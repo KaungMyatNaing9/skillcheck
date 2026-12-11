@@ -59,7 +59,11 @@ def load_suite(spec: str) -> Suite:
     else:
         path = Path(spec)
         if not path.exists():
-            raise SkillCheckError(f"Task suite not found: {spec}")
+            raise SkillCheckError(
+                f"Task suite not found: {spec}. "
+                "Pass --tasks builtin, a suite.yaml, suite.yml, or suite.json file, "
+                "or a directory that contains one of those files."
+            )
         if path.is_dir():
             path = _find_suite_file(path)
     if not path.is_file():
@@ -187,11 +191,18 @@ def _read_document(path: Path) -> dict[str, object]:
         elif suffix in {".yaml", ".yml"}:
             loaded = yaml.safe_load(text)
         else:
-            raise SkillCheckError(f"{path}: suite file must be .yaml, .yml, or .json.")
+            raise SkillCheckError(f"Bad task file {path}: suite file must be .yaml, .yml, or .json.")
     except json.JSONDecodeError as exc:
-        raise SkillCheckError(f"{path}: invalid JSON: {exc}") from exc
+        raise SkillCheckError(f"Bad task file {path}: invalid JSON ({exc}).") from exc
     except yaml.YAMLError as exc:
-        raise SkillCheckError(f"{path}: invalid YAML: {exc}") from exc
+        problem = getattr(exc, "problem", None)
+        if isinstance(problem, str) and problem.strip():
+            detail = problem.strip()
+        else:
+            detail = " ".join(line.strip() for line in str(exc).splitlines() if line.strip())
+        raise SkillCheckError(f"Bad task file {path}: invalid YAML ({detail}).") from exc
     if not isinstance(loaded, dict):
-        raise SkillCheckError(f"{path}: the suite file must contain an object.")
+        raise SkillCheckError(
+            f"Bad task file {path}: the suite file must contain a YAML or JSON object with a tasks list."
+        )
     return loaded

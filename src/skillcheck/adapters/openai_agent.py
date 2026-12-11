@@ -230,7 +230,10 @@ def build_openai_adapter(options: dict[str, str]) -> OpenAICompatibleAdapter:
     model = _first(options.get("model"), "SKILLCHECK_MODEL", "OPENAI_MODEL")
     base_url = _first(options.get("base_url"), "SKILLCHECK_BASE_URL", "OPENAI_BASE_URL") or "https://api.openai.com/v1"
     if not api_key:
-        raise SkillCheckError("Set SKILLCHECK_API_KEY or OPENAI_API_KEY to use the openai adapter.")
+        raise SkillCheckError(
+            "Missing API key. Set SKILLCHECK_API_KEY or OPENAI_API_KEY before --agent openai. "
+            "There is no default key, and SkillCheck will not call a model without one."
+        )
     if not model:
         raise SkillCheckError("Set SKILLCHECK_MODEL or OPENAI_MODEL to use the openai adapter.")
     max_turns = _option_int(options, "max_turns", 8)

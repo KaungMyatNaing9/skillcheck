@@ -190,5 +190,12 @@ tasks:
 
 
 def test_missing_suite_path() -> None:
-    with pytest.raises(SkillCheckError, match="not found"):
+    with pytest.raises(SkillCheckError, match="Task suite not found"):
         load_suite("/no/such/suite.yaml")
+
+
+def test_bad_task_file_names_the_yaml_error(tmp_path: Path) -> None:
+    path = tmp_path / "suite.yaml"
+    path.write_text("tasks: [\n", encoding="utf-8")
+    with pytest.raises(SkillCheckError, match="Bad task file"):
+        load_suite(str(path))

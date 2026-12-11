@@ -103,7 +103,7 @@ print("SKILLCHECK_METRICS " + json.dumps({
             tasks=str(suite),
             skills=[str(skill)],
             agent="command",
-            trials=2,
+            trials=6,
             bootstrap_samples=200,
             agent_options={"command": f"{sys.executable} {script}"},
             output_dir=None,

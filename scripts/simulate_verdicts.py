@@ -121,6 +121,10 @@ def render() -> str:
         f"baseline pass probability: {NULL[0]:.2f}",
         f"treatment pass probability: {NULL[1]:.2f}",
         *_format_counts(null_counts),
+        (
+            "null skill directional false positives (helps or hurts): "
+            f"{null_counts[HELPS] + null_counts[HURTS]}/{STUDIES}"
+        ),
         "",
         "real-effect skill",
         f"baseline pass probability: {REAL[0]:.2f}",

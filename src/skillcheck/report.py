@@ -207,10 +207,12 @@ def render_markdown(document: dict[str, object]) -> str:
             "for a verdict, the reason labels two trial counts separately: a 1/sqrt(n) "
             "approximation, and a seeded power simulation of the percentile interval. "
             "SkillCheck says **helps** or "
-            "**hurts** only when that pass-rate interval excludes zero and the direction "
-            "remains after dropping the single most extreme task. It says **no detectable "
-            "effect** only when the interval lies inside the negligible band. Otherwise the "
-            "result is **inconclusive**.",
+            "**hurts** only when that pass-rate interval excludes zero, the direction "
+            "remains after dropping the single most extreme task, and a sign-flip "
+            "permutation test rejects a zero effect at the same confidence. If the "
+            "percentile interval and the permutation test disagree, the result is "
+            "**inconclusive**. It says **no detectable effect** only when the interval "
+            "lies inside the negligible band. Otherwise the result is **inconclusive**.",
             "",
             str(document.get("disclaimer") or DISCLAIMER),
             "",
@@ -469,6 +471,10 @@ def _verdict_dict(verdict: Verdict) -> dict[str, object]:
         "power_simulation_studies": verdict.power_simulation_studies,
         "power_simulation_target": verdict.power_simulation_target,
         "power_simulation_reached_target": verdict.power_simulation_reached_target,
+        "permutation_p_value": verdict.permutation_p_value,
+        "permutation_rejects": verdict.permutation_rejects,
+        "permutation_exact": verdict.permutation_exact,
+        "permutation_agrees": verdict.permutation_agrees,
     }
 
 
