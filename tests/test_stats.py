@@ -5,7 +5,6 @@ from __future__ import annotations
 import random
 
 import pytest
-from tests.conftest import make_run, runs_for
 
 from skillcheck.errors import SkillCheckError
 from skillcheck.stats import (
@@ -15,13 +14,21 @@ from skillcheck.stats import (
     NO_EFFECT,
     Interval,
     analyze,
+    bca_interval,
+    bootstrap_interval,
     bootstrap_samples,
     classify_verdict,
+    inverse_normal_cdf,
+    normal_cdf,
     pair_runs,
+    pairs_from_deltas,
     pass_delta,
+    pass_rate_verdict,
     percentile,
+    permutation_test,
     trials_needed,
 )
+from tests.conftest import make_run, runs_for
 
 
 def test_percentile_matches_type7_examples() -> None:
@@ -260,3 +267,130 @@ def test_zero_width_and_single_task_warnings() -> None:
     assert "one task" in text
     assert "zero width" in text
     assert analysis.verdict.label == HELPS
+
+
+def test_normal_quantile_matches_known_values() -> None:
+    assert normal_cdf(0) == pytest.approx(0.5)
+    assert inverse_normal_cdf(0.5) == pytest.approx(0, abs=1e-9)
+    assert inverse_normal_cdf(0.975) == pytest.approx(1.95996398454, abs=1e-6)
+    assert normal_cdf(inverse_normal_cdf(0.025)) == pytest.approx(0.025, abs=1e-9)
+
+
+def test_constant_sample_bca_matches_percentile() -> None:
+    by_task = pairs_from_deltas({"a": [1, 1, 1, 1], "b": [1, 1, 1, 1]})
+    percentile_interval = bootstrap_interval(by_task, pass_delta, seed=0, samples=200, confidence=0.95)
+    corrected = bca_interval(by_task, pass_delta, seed=0, samples=200, confidence=0.95)
+    assert percentile_interval == Interval(1, 1, 1)
+    assert corrected == percentile_interval
+
+
+def test_bca_matches_an_independent_formula() -> None:
+    by_task = pairs_from_deltas({"a": [1, 1, 0, 0], "b": [1, 0, 1, 0]})
+    seed, samples, confidence = 3, 400, 0.9
+    actual = bca_interval(by_task, pass_delta, seed=seed, samples=samples, confidence=confidence)
+    draws = bootstrap_samples(by_task, pass_delta, seed=seed, samples=samples)
+    estimate = sum(sum(pass_delta(pair) for pair in pairs) / len(pairs) for pairs in by_task.values()) / len(by_task)
+    jackknife: list[float] = []
+    for task_id in sorted(by_task):
+        pairs = by_task[task_id]
+        for index in range(len(pairs)):
+            reduced = dict(by_task)
+            reduced[task_id] = pairs[:index] + pairs[index + 1 :]
+            task_means = [sum(pass_delta(pair) for pair in reduced[key]) / len(reduced[key]) for key in sorted(reduced)]
+            jackknife.append(sum(task_means) / len(task_means))
+    center = sum(jackknife) / len(jackknife)
+    diffs = [center - value for value in jackknife]
+    sum_squares = sum(diff * diff for diff in diffs)
+    acceleration = sum(diff**3 for diff in diffs) / (6 * sum_squares**1.5)
+    less = sum(1 for draw in draws if draw < estimate)
+    proportion = less / len(draws)
+    floor = 1 / (len(draws) + 1)
+    proportion = min(max(proportion, floor), 1 - floor)
+    z0 = inverse_normal_cdf(proportion)
+    alpha = (1 - confidence) / 2
+
+    def level(tail: float) -> float:
+        z_tail = inverse_normal_cdf(tail)
+        return normal_cdf(z0 + (z0 + z_tail) / (1 - acceleration * (z0 + z_tail)))
+
+    assert actual.estimate == pytest.approx(estimate)
+    assert actual.ci_low == pytest.approx(percentile(draws, level(alpha)))
+    assert actual.ci_high == pytest.approx(percentile(draws, level(1 - alpha)))
+
+
+def test_exact_sign_flip_permutation() -> None:
+    four = pairs_from_deltas({"a": [1, 1], "b": [1, 1]})
+    result = permutation_test(four, pass_delta, seed=0, samples=50)
+    assert result.exact is True
+    assert result.permutations == 16
+    assert result.p_value == pytest.approx(2 / 16)
+    six = pairs_from_deltas({"a": [1, 1, 1], "b": [1, 1, 1]})
+    six_result = permutation_test(six, pass_delta, seed=99, samples=50)
+    assert six_result.exact is True
+    assert six_result.p_value == pytest.approx(2 / 64)
+    zeros = pairs_from_deltas({"a": [0, 0], "b": [0, 0]})
+    assert permutation_test(zeros, pass_delta, seed=0, samples=10).p_value == 1
+
+
+def test_monte_carlo_permutation_is_seeded() -> None:
+    by_task = pairs_from_deltas({"a": [1, 0, -1, 1, 0, 0, 1, 0], "b": [0, 1, 0, -1, 1, 0, 0, 1]})
+    kwargs = {"seed": 11, "samples": 300, "exact_limit": 4}
+    first = permutation_test(by_task, pass_delta, **kwargs)
+    second = permutation_test(by_task, pass_delta, **kwargs)
+    assert first.exact is False
+    assert first.p_value == second.p_value
+    assert 0 < first.p_value <= 1
+
+
+def test_bca_requires_two_trials_per_task() -> None:
+    with pytest.raises(SkillCheckError, match="jackknife"):
+        bca_interval(pairs_from_deltas({"a": [1], "b": [1, 0]}), pass_delta, seed=0, samples=50, confidence=0.95)
+
+
+@pytest.mark.parametrize(
+    "deltas",
+    [
+        {"a": [1, 1], "b": [1, 1]},
+        {"a": [0, 0], "b": [0, 0]},
+        {"a": [1, 1], "b": [0, 0], "c": [0, 0]},
+        {"a": [1, -1, 0, 1], "b": [0, 1, -1, 0]},
+        {"a": [-1, -1], "b": [-1, 0]},
+    ],
+)
+def test_pass_rate_verdict_matches_analyze(deltas: dict[str, list[int]]) -> None:
+    runs = runs_for(deltas)
+    kwargs = {"seed": 4, "confidence": 0.95, "bootstrap_samples": 200, "margin": 0.05}
+    full = analyze(runs, **kwargs)
+    light = pass_rate_verdict(runs, **kwargs)
+    assert light.label == full.verdict.label
+    assert light.outlier_driven == full.verdict.outlier_driven
+    assert light.extreme_task_id == full.verdict.extreme_task_id
+    assert light.suggested_trials_per_task == full.verdict.suggested_trials_per_task
+
+
+def test_power_simulation_is_seeded_and_labeled_apart_from_sqrt_n() -> None:
+    runs = runs_for({"a": [1, 0, 0, -1, 1, 0], "b": [0, 1, -1, 0, 1, 0], "c": [1, -1, 0, 0, 0, 1]})
+    kwargs = {
+        "seed": 2,
+        "confidence": 0.95,
+        "bootstrap_samples": 200,
+        "margin": 0.05,
+        "power_simulation": True,
+        "power_studies": 15,
+        "power_inner_samples": 200,
+        "power_max_trials": 24,
+    }
+    first = analyze(runs, **kwargs)
+    second = analyze(runs, **kwargs)
+    reason = first.verdict.reason
+    assert first.verdict.label == INCONCLUSIVE
+    assert "1/sqrt(n) approximation" in reason
+    assert "This 1/sqrt(n) figure is an approximation, not a power simulation." in reason
+    assert "Seeded power simulation" in reason
+    assert "separate from the 1/sqrt(n) approximation" in reason
+    assert first.verdict.suggested_trials_per_task is not None
+    assert first.verdict.power_simulation_trials is not None
+    assert first.verdict.power_simulation_seed == 2
+    assert first.verdict.reason == second.verdict.reason
+    assert first.verdict.power_simulation_trials == second.verdict.power_simulation_trials
+    assert first.verdict.power_simulation_power == second.verdict.power_simulation_power

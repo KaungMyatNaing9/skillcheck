@@ -1,6 +1,6 @@
 # Roadmap
 
-Milestone 1 is the local A/B harness in this repository. Later milestones are not started. None of them should ship a score that drops the confidence interval, the trial count, or the outlier check.
+Milestone 1 is the local A/B harness in this repository. Milestone 3 has a seeded power simulation and a synthetic cross-check of the percentile interval, described below. The rest of milestone 3, and milestones 4–7, are not started. None of them should ship a score that drops the confidence interval, the trial count, or the outlier check.
 
 ## Milestone 1 — Local A/B harness (this release)
 
@@ -30,11 +30,16 @@ Until that exists, README examples that mention those CLIs stay templates, not c
 
 The milestone 1 interval treats the task list as fixed. That is the right question for "these tasks," and it is the wrong question for "tasks like these."
 
+Started, on synthetic data only. No live model was called.
+
+- A seeded power simulation, printed beside the `1/sqrt(n)` approximation and labeled as a simulation. It does not replace that approximation, and it does not apply the outlier check.
+- A cross-check of the percentile interval against a sign-flip permutation test and a BCa interval (`scripts/crosscheck_intervals.py`)
+
+Not started:
+
 - A task-cluster bootstrap, reported separately, for anyone who wants to generalize past the suite
 - A pre-registered trial count, and a sequential rule that does not peek and then stop on a favorable interval
 - A correction when several skills are compared in one family of runs, so a leaderboard cannot crown noise
-- A power simulation to replace the `1/sqrt(n)` trial suggestion
-- A cross-check of the percentile interval against a permutation test or a BCa interval on synthetic data
 
 ## Milestone 4 — GitHub Action
 
