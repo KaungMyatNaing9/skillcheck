@@ -36,8 +36,16 @@ On the pass-rate difference only:
 - ``inconclusive`` otherwise, including fewer than 2 trials
 
 Cost and token intervals are reported beside the verdict. They never change it.
-The extra-trial suggestion assumes the standard error shrinks like 1/sqrt(n).
-It is not a power simulation.
+
+Trial-count suggestions, when the interval is too wide for a verdict, are two
+labeled figures:
+
+- ``1/sqrt(n) approximation``: the standard error is assumed to shrink like
+  ``1/sqrt(n)`` and the estimate is assumed not to move.
+- ``Seeded power simulation``: observed pair outcomes are resampled and the
+  percentile interval is recomputed. It is not the ``1/sqrt(n)`` figure.
+  The report runs it. ``analyze`` runs it only when asked. It scores the
+  interval, not the leave-one-task-out check.
 """
 
 from __future__ import annotations
@@ -45,7 +53,7 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from skillcheck.errors import SkillCheckError
 from skillcheck.formatting import format_confidence, format_pp
@@ -141,6 +149,47 @@ class Verdict:
     suggested_trials_per_task: int | None
     trials_to_detect_observed_effect: int | None
     trials_for_margin_precision: int | None
+    power_simulation_trials: int | None = None
+    power_simulation_power: float | None = None
+    power_simulation_seed: int | None = None
+    power_simulation_studies: int | None = None
+    power_simulation_target: float | None = None
+    power_simulation_reached_target: bool | None = None
+
+
+@dataclass(frozen=True)
+class PermutationResult:
+    """Two-sided paired sign-flip test of a suite mean.
+
+    `p_value` counts permutations whose absolute statistic is at least the
+    absolute observed statistic, including the observed assignment itself.
+    `exact` is true when every assignment was enumerated. Otherwise `p_value`
+    is a seeded Monte Carlo estimate, `(1 + hits) / (1 + permutations)`.
+    """
+
+    observed: float
+    p_value: float
+    permutations: int
+    seed: int
+    exact: bool
+
+
+@dataclass(frozen=True)
+class PowerSimulation:
+    """Smallest simulated trial count whose estimated power meets the target.
+
+    `trials_per_task` is that count when `reached_target` is true. Otherwise it
+    is the count on the grid with the highest estimated power.
+    """
+
+    trials_per_task: int
+    power: float
+    reached_target: bool
+    seed: int
+    studies: int
+    target_power: float
+    goal: str
+    grid: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -195,6 +244,239 @@ def trials_needed(current: int, half_width: float, target_half_width: float) -> 
         return current
     scaled = current * (half_width / target_half_width) ** 2
     return max(current, math.ceil(scaled - 1e-12))
+
+
+def normal_cdf(z: float) -> float:
+    """Standard normal CDF via `math.erf`."""
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def inverse_normal_cdf(probability: float) -> float:
+    """Standard normal quantile, by bisection of `normal_cdf`.
+
+    `probability` must be strictly between 0 and 1.
+    """
+    if not 0.0 < probability < 1.0:
+        raise SkillCheckError("Normal quantile probability must be between 0 and 1.")
+    low = -8.0
+    high = 8.0
+    while normal_cdf(low) > probability and low > -1e6:
+        low *= 2
+    while normal_cdf(high) < probability and high < 1e6:
+        high *= 2
+    for _ in range(80):
+        mid = (low + high) / 2
+        if normal_cdf(mid) < probability:
+            low = mid
+        else:
+            high = mid
+    return (low + high) / 2
+
+
+def pairs_from_deltas(deltas: dict[str, Sequence[float]]) -> dict[str, list[Pair]]:
+    """Build pairs whose pass-rate deltas are -1, 0, or 1.
+
+    Keys are task ids. Values are per-trial treatment-minus-baseline outcomes.
+    """
+    if not deltas:
+        raise SkillCheckError("No tasks to build pairs from.")
+    by_task: dict[str, list[Pair]] = {}
+    for task_id, task_deltas in deltas.items():
+        if not isinstance(task_id, str) or not task_id:
+            raise SkillCheckError("Task ids must be non-empty strings.")
+        if not task_deltas:
+            raise SkillCheckError(f"Task {task_id} has no deltas.")
+        by_task[task_id] = [_pair_for_delta(task_id, index, delta) for index, delta in enumerate(task_deltas, start=1)]
+    return by_task
+
+
+def bca_interval(
+    by_task: dict[str, list[Pair]],
+    selector: Callable[[Pair], float],
+    *,
+    seed: int,
+    samples: int,
+    confidence: float,
+) -> Interval:
+    """Bias-corrected and accelerated interval for the same statistic as the percentile bootstrap.
+
+    Bootstrap replicates are `bootstrap_samples` with the same seed, so the
+    replicate stream matches the percentile interval. The acceleration comes
+    from the jackknife that deletes one trial pair at a time. Every task needs
+    at least two pairs. A constant bootstrap sample returns the point estimate.
+    """
+    _check_confidence(confidence)
+    estimate = _suite_mean(by_task, selector)
+    draws = bootstrap_samples(by_task, selector, seed=seed, samples=samples)
+    if all(math.isclose(draw, estimate, abs_tol=1e-12) for draw in draws):
+        return Interval(estimate=estimate, ci_low=estimate, ci_high=estimate)
+    acceleration = _acceleration(_jackknife_statistics(by_task, selector))
+    z0 = inverse_normal_cdf(_bias_proportion(draws, estimate))
+    alpha = (1 - confidence) / 2
+    low = percentile(draws, _bca_probability(z0, acceleration, alpha))
+    high = percentile(draws, _bca_probability(z0, acceleration, 1 - alpha))
+    if high < low:
+        low, high = high, low
+    return Interval(estimate=estimate, ci_low=low, ci_high=high)
+
+
+def permutation_test(
+    by_task: dict[str, list[Pair]],
+    selector: Callable[[Pair], float],
+    *,
+    seed: int,
+    samples: int,
+    exact_limit: int = 16,
+) -> PermutationResult:
+    """Two-sided sign-flip test of the suite mean of pair values.
+
+    Under the null, each pair's selected value is multiplied by -1 or left
+    alone with equal probability. That is the paired permutation of swapping
+    baseline and treatment when the value is a difference. Task ids are visited
+    in sorted order. At most `exact_limit` pairs (default 16) are enumerated.
+    Larger samples use a seeded Monte Carlo test.
+    """
+    if exact_limit < 1:
+        raise SkillCheckError("Permutation exact limit must be at least 1.")
+    groups = [[selector(pair) for pair in by_task[task_id]] for task_id in sorted(by_task)]
+    if not groups or any(len(group) == 0 for group in groups):
+        raise SkillCheckError("Permutation test needs at least one pair in every task.")
+    observed = _mean_of_group_means(groups)
+    total = sum(len(group) for group in groups)
+    if total <= exact_limit:
+        hits = _exact_sign_flip_hits(groups, observed)
+        permutations = 1 << total
+        return PermutationResult(
+            observed=observed,
+            p_value=hits / permutations,
+            permutations=permutations,
+            seed=seed,
+            exact=True,
+        )
+    if samples < 1:
+        raise SkillCheckError("Permutation sample count must be at least 1.")
+    hits = _monte_carlo_sign_flip_hits(groups, observed, seed=seed, samples=samples)
+    return PermutationResult(
+        observed=observed,
+        p_value=(hits + 1) / (samples + 1),
+        permutations=samples,
+        seed=seed,
+        exact=False,
+    )
+
+
+def pass_rate_verdict(
+    runs: Sequence[RunRecord],
+    *,
+    seed: int,
+    confidence: float,
+    bootstrap_samples: int,
+    margin: float,
+) -> Verdict:
+    """Pass-rate verdict only: percentile interval, outlier check, no other metrics.
+
+    The label matches `analyze` for the same runs. Secondary intervals are not
+    computed, and the power simulation is not run.
+    """
+    _check_analyze_args(confidence=confidence, bootstrap_samples=bootstrap_samples, margin=margin)
+    by_task = pair_runs(runs)
+    return _verdict_from_pairs(
+        by_task,
+        seed=seed,
+        confidence=confidence,
+        bootstrap_samples=bootstrap_samples,
+        margin=margin,
+    )
+
+
+def simulate_power(
+    by_task: dict[str, list[Pair]],
+    *,
+    seed: int,
+    confidence: float,
+    margin: float,
+    estimate: float,
+    studies: int = 40,
+    inner_samples: int = 200,
+    target_power: float = 0.8,
+    max_trials: int = 64,
+) -> PowerSimulation:
+    """Estimate power by resampling observed pair deltas within each task.
+
+    Candidate trial counts start at the current count and double until
+    `max_trials`. Simulation stops at the first count whose estimated power
+    meets the target; `grid` is the counts that were actually simulated.
+    Each study draws that many deltas with replacement from the task's
+    observed deltas, then builds a percentile interval. The goal is a CI
+    that excludes zero in the direction of `estimate` when that estimate
+    sits outside the negligible band, and a CI inside the band otherwise.
+    The leave-one-task-out check is not part of the score.
+    """
+    _check_confidence(confidence)
+    if not 0 < margin < 1:
+        raise SkillCheckError("The negligible margin must be between 0 and 1.")
+    if studies < 1 or studies > 10_000:
+        raise SkillCheckError("Power-simulation study count must be from 1 to 10000.")
+    if inner_samples < 1:
+        raise SkillCheckError("Power-simulation bootstrap samples must be at least 1.")
+    if not 0 < target_power < 1:
+        raise SkillCheckError("Target power must be between 0 and 1.")
+    if not by_task:
+        raise SkillCheckError("No tasks to simulate.")
+    current = min(len(pairs) for pairs in by_task.values())
+    if current < 1:
+        raise SkillCheckError("Power simulation needs at least one trial.")
+    if max_trials < current:
+        max_trials = current
+    empirical = {task_id: [pass_delta(pair) for pair in by_task[task_id]] for task_id in sorted(by_task)}
+    goal = "exclude-zero" if abs(estimate) > margin else "inside-margin"
+    grid = tuple(_trial_grid(current, max_trials))
+    rng = random.Random(seed)
+    best_n = grid[0]
+    best_power = -1.0
+    chosen: tuple[int, float] | None = None
+    evaluated: list[int] = []
+    for trials in grid:
+        evaluated.append(trials)
+        successes = 0
+        for _ in range(studies):
+            simulated = {
+                task_id: [values[rng.randrange(len(values))] for _ in range(trials)]
+                for task_id, values in empirical.items()
+            }
+            inner_seed = rng.randrange(2**31)
+            interval = bootstrap_interval(
+                pairs_from_deltas(simulated),
+                pass_delta,
+                seed=inner_seed,
+                samples=inner_samples,
+                confidence=confidence,
+            )
+            if _interval_meets_goal(interval, goal=goal, estimate=estimate, margin=margin):
+                successes += 1
+        power = successes / studies
+        if power > best_power:
+            best_power = power
+            best_n = trials
+        if chosen is None and power + 1e-15 >= target_power:
+            chosen = (trials, power)
+            break
+    if chosen is not None:
+        trials_per_task, power = chosen
+        reached = True
+    else:
+        trials_per_task, power = best_n, best_power
+        reached = False
+    return PowerSimulation(
+        trials_per_task=trials_per_task,
+        power=power,
+        reached_target=reached,
+        seed=seed,
+        studies=studies,
+        target_power=target_power,
+        goal=goal,
+        grid=tuple(evaluated),
+    )
 
 
 def pair_runs(runs: Sequence[RunRecord]) -> dict[str, list[Pair]]:
@@ -292,14 +574,19 @@ def analyze(
     confidence: float,
     bootstrap_samples: int,
     margin: float,
+    power_simulation: bool = False,
+    power_studies: int = 40,
+    power_inner_samples: int = 200,
+    power_target: float = 0.8,
+    power_max_trials: int = 64,
 ) -> Analysis:
-    """Pair runs and compute intervals, the outlier check, and the verdict."""
-    if bootstrap_samples < MIN_BOOTSTRAP_SAMPLES:
-        raise SkillCheckError(f"Bootstrap samples must be at least {MIN_BOOTSTRAP_SAMPLES}. Got {bootstrap_samples}.")
-    if not 0 < confidence < 1:
-        raise SkillCheckError("Confidence must be between 0 and 1.")
-    if not 0 < margin < 1:
-        raise SkillCheckError("The negligible margin must be between 0 and 1.")
+    """Pair runs and compute intervals, the outlier check, and the verdict.
+
+    `power_simulation` adds the seeded trial-count simulation when the verdict
+    is inconclusive because the interval is wide. The report turns this on.
+    Direct callers, including the verdict-frequency script, leave it off.
+    """
+    _check_analyze_args(confidence=confidence, bootstrap_samples=bootstrap_samples, margin=margin)
     by_task = pair_runs(runs)
     min_trials = min(len(pairs) for pairs in by_task.values())
     pass_rate = bootstrap_interval(by_task, pass_delta, seed=seed, samples=bootstrap_samples, confidence=confidence)
@@ -331,23 +618,37 @@ def analyze(
         _summarize_task(task_id, pairs, seed=seed, samples=bootstrap_samples, confidence=confidence)
         for task_id, pairs in sorted(by_task.items())
     )
-    extreme = _extreme_task(per_task)
-    reduced_interval: Interval | None = None
-    if len(by_task) >= 2 and extreme is not None:
-        reduced_map = {key: value for key, value in by_task.items() if key != extreme.task_id}
-        reduced_interval = bootstrap_interval(
-            reduced_map, pass_delta, seed=seed, samples=bootstrap_samples, confidence=confidence
-        )
-    verdict = classify_verdict(
-        trials=min_trials,
-        margin=margin,
+    verdict = _verdict_from_pairs(
+        by_task,
+        seed=seed,
         confidence=confidence,
+        bootstrap_samples=bootstrap_samples,
+        margin=margin,
         full=pass_rate,
-        reduced=reduced_interval,
-        extreme_task_id=None if extreme is None else extreme.task_id,
-        extreme_effect=None if extreme is None else extreme.pass_rate.estimate,
-        task_count=len(by_task),
+        min_trials=min_trials,
     )
+    if power_simulation and verdict.suggested_trials_per_task is not None:
+        simulated = simulate_power(
+            by_task,
+            seed=seed,
+            confidence=confidence,
+            margin=margin,
+            estimate=pass_rate.estimate,
+            studies=power_studies,
+            inner_samples=power_inner_samples,
+            target_power=power_target,
+            max_trials=power_max_trials,
+        )
+        verdict = replace(
+            verdict,
+            reason=f"{verdict.reason} {_power_sentence(simulated, margin)}",
+            power_simulation_trials=simulated.trials_per_task,
+            power_simulation_power=simulated.power,
+            power_simulation_seed=simulated.seed,
+            power_simulation_studies=simulated.studies,
+            power_simulation_target=simulated.target_power,
+            power_simulation_reached_target=simulated.reached_target,
+        )
     warnings = _warnings(
         runs=runs,
         by_task=by_task,
@@ -570,8 +871,9 @@ def _wide_reason(
         )
         if advice is not None:
             text += (
-                f"If the standard error shrinks like 1/sqrt(n), about {advice} trials per task "
-                "would be needed for the CI to fall inside the band. "
+                f"1/sqrt(n) approximation: if the standard error shrinks like 1/sqrt(n) and the "
+                f"estimate does not move, about {advice} trials per task would be needed for the "
+                "CI to fall inside the band. "
             )
     else:
         advice = detect
@@ -581,11 +883,11 @@ def _wide_reason(
         )
         if advice is not None:
             text += (
-                f"If the true effect equals the current estimate ({format_pp(full.estimate)} pp) "
-                "and the standard error shrinks like 1/sqrt(n), about "
+                f"1/sqrt(n) approximation: if the true effect equals the current estimate "
+                f"({format_pp(full.estimate)} pp) and the standard error shrinks like 1/sqrt(n), about "
                 f"{advice} trials per task would be needed for a {level}% CI to exclude zero. "
             )
-    text += "That trial count is an approximation, not a power simulation."
+    text += "This 1/sqrt(n) figure is an approximation, not a power simulation."
     if outlier_driven and reduced is not None:
         text += f" Removing task {extreme_task_id} also changes the estimate to {format_pp(reduced.estimate)} pp."
     return text
@@ -668,14 +970,6 @@ def _summarize_task(
         agent_errors_baseline=sum(1 for pair in pairs if pair.agent_error_baseline),
         agent_errors_treatment=sum(1 for pair in pairs if pair.agent_error_treatment),
     )
-
-
-def _extreme_task(tasks: tuple[TaskSummary, ...]) -> TaskSummary | None:
-    if not tasks:
-        return None
-    largest = max(abs(task.pass_rate.estimate) for task in tasks)
-    candidates = [task for task in tasks if abs(task.pass_rate.estimate) == largest]
-    return min(candidates, key=lambda task: task.task_id)
 
 
 def _warnings(
@@ -768,3 +1062,242 @@ def _sign(value: float) -> int:
     if value < -_SIGN_EPS:
         return -1
     return 0
+
+
+def _check_confidence(confidence: float) -> None:
+    if not 0 < confidence < 1:
+        raise SkillCheckError("Confidence must be between 0 and 1.")
+
+
+def _check_analyze_args(*, confidence: float, bootstrap_samples: int, margin: float) -> None:
+    if bootstrap_samples < MIN_BOOTSTRAP_SAMPLES:
+        raise SkillCheckError(f"Bootstrap samples must be at least {MIN_BOOTSTRAP_SAMPLES}. Got {bootstrap_samples}.")
+    _check_confidence(confidence)
+    if not 0 < margin < 1:
+        raise SkillCheckError("The negligible margin must be between 0 and 1.")
+
+
+def _verdict_from_pairs(
+    by_task: dict[str, list[Pair]],
+    *,
+    seed: int,
+    confidence: float,
+    bootstrap_samples: int,
+    margin: float,
+    full: Interval | None = None,
+    min_trials: int | None = None,
+) -> Verdict:
+    if min_trials is None:
+        min_trials = min(len(pairs) for pairs in by_task.values())
+    if full is None:
+        full = bootstrap_interval(by_task, pass_delta, seed=seed, samples=bootstrap_samples, confidence=confidence)
+    extreme = _extreme_effect(by_task)
+    reduced_interval: Interval | None = None
+    extreme_task_id: str | None = None
+    extreme_effect: float | None = None
+    if len(by_task) >= 2 and extreme is not None:
+        extreme_task_id, extreme_effect = extreme
+        reduced_map = {key: value for key, value in by_task.items() if key != extreme_task_id}
+        reduced_interval = bootstrap_interval(
+            reduced_map, pass_delta, seed=seed, samples=bootstrap_samples, confidence=confidence
+        )
+    return classify_verdict(
+        trials=min_trials,
+        margin=margin,
+        confidence=confidence,
+        full=full,
+        reduced=reduced_interval,
+        extreme_task_id=extreme_task_id,
+        extreme_effect=extreme_effect,
+        task_count=len(by_task),
+    )
+
+
+def _extreme_effect(by_task: dict[str, list[Pair]]) -> tuple[str, float] | None:
+    if not by_task:
+        return None
+    effects = [(task_id, _mean([pass_delta(pair) for pair in pairs])) for task_id, pairs in by_task.items()]
+    largest = max(abs(effect) for _, effect in effects)
+    task_id, effect = min((item for item in effects if abs(item[1]) == largest), key=lambda item: item[0])
+    return task_id, effect
+
+
+def _pair_for_delta(task_id: str, trial: int, delta: float) -> Pair:
+    if math.isclose(delta, 1.0):
+        baseline, treatment = False, True
+    elif math.isclose(delta, -1.0):
+        baseline, treatment = True, False
+    elif math.isclose(delta, 0.0):
+        baseline, treatment = False, False
+    else:
+        raise SkillCheckError(f"Pass delta must be -1, 0, or 1. Got {delta}.")
+    return Pair(
+        task_id=task_id,
+        trial=trial,
+        passed_baseline=baseline,
+        passed_treatment=treatment,
+        tokens_baseline=None,
+        tokens_treatment=None,
+        cost_baseline=None,
+        cost_treatment=None,
+        wall_baseline=0.0,
+        wall_treatment=0.0,
+        diff_lines_baseline=0,
+        diff_lines_treatment=0,
+        turns_baseline=None,
+        turns_treatment=None,
+        tool_calls_baseline=None,
+        tool_calls_treatment=None,
+        agent_error_baseline=False,
+        agent_error_treatment=False,
+    )
+
+
+def _jackknife_statistics(
+    by_task: dict[str, list[Pair]],
+    selector: Callable[[Pair], float],
+) -> list[float]:
+    statistics: list[float] = []
+    for task_id in sorted(by_task):
+        pairs = by_task[task_id]
+        if len(pairs) < 2:
+            raise SkillCheckError(
+                f"BCa jackknife needs at least 2 trials in every task. Task {task_id} has {len(pairs)}."
+            )
+        for index in range(len(pairs)):
+            reduced = dict(by_task)
+            reduced[task_id] = pairs[:index] + pairs[index + 1 :]
+            statistics.append(_suite_mean(reduced, selector))
+    return statistics
+
+
+def _acceleration(jackknife: Sequence[float]) -> float:
+    if not jackknife:
+        raise SkillCheckError("BCa acceleration needs jackknife values.")
+    center = _mean(list(jackknife))
+    diffs = [center - value for value in jackknife]
+    sum_squares = sum(diff * diff for diff in diffs)
+    if sum_squares <= 0:
+        return 0.0
+    return sum(diff * diff * diff for diff in diffs) / (6 * (sum_squares**1.5))
+
+
+def _bias_proportion(draws: Sequence[float], estimate: float) -> float:
+    less = sum(1 for draw in draws if draw < estimate)
+    proportion = less / len(draws)
+    floor = 1 / (len(draws) + 1)
+    if proportion < floor:
+        return floor
+    if proportion > 1 - floor:
+        return 1 - floor
+    return proportion
+
+
+def _bca_probability(z0: float, acceleration: float, tail: float) -> float:
+    z_tail = inverse_normal_cdf(tail)
+    denominator = 1 - acceleration * (z0 + z_tail)
+    if denominator == 0:
+        raise SkillCheckError("BCa adjustment is undefined for this sample.")
+    probability = normal_cdf(z0 + (z0 + z_tail) / denominator)
+    if probability < 0:
+        return 0.0
+    if probability > 1:
+        return 1.0
+    return probability
+
+
+def _mean_of_group_means(groups: Sequence[Sequence[float]]) -> float:
+    return _mean([_mean(list(group)) for group in groups])
+
+
+def _sign_flip_statistic(groups: Sequence[Sequence[float]], mask: int) -> float:
+    cursor = 0
+    flipped: list[list[float]] = []
+    for group in groups:
+        values: list[float] = []
+        for value in group:
+            if mask & (1 << cursor):
+                values.append(-value)
+            else:
+                values.append(value)
+            cursor += 1
+        flipped.append(values)
+    return _mean_of_group_means(flipped)
+
+
+def _exact_sign_flip_hits(groups: Sequence[Sequence[float]], observed: float) -> int:
+    total = sum(len(group) for group in groups)
+    hits = 0
+    threshold = abs(observed) - 1e-12
+    for mask in range(1 << total):
+        if abs(_sign_flip_statistic(groups, mask)) >= threshold:
+            hits += 1
+    return hits
+
+
+def _monte_carlo_sign_flip_hits(
+    groups: Sequence[Sequence[float]],
+    observed: float,
+    *,
+    seed: int,
+    samples: int,
+) -> int:
+    rng = random.Random(seed)
+    threshold = abs(observed) - 1e-12
+    hits = 0
+    for _ in range(samples):
+        flipped: list[list[float]] = []
+        for group in groups:
+            flipped.append([-value if rng.randrange(2) else value for value in group])
+        if abs(_mean_of_group_means(flipped)) >= threshold:
+            hits += 1
+    return hits
+
+
+def _trial_grid(current: int, max_trials: int) -> list[int]:
+    grid = [current]
+    trial_count = current
+    while trial_count < max_trials:
+        trial_count = min(max_trials, trial_count * 2)
+        if trial_count not in grid:
+            grid.append(trial_count)
+        if trial_count == max_trials:
+            break
+    return grid
+
+
+def _interval_meets_goal(interval: Interval, *, goal: str, estimate: float, margin: float) -> bool:
+    if goal == "inside-margin":
+        return interval.ci_low >= -margin and interval.ci_high <= margin
+    if estimate > 0:
+        return interval.ci_low > 0
+    if estimate < 0:
+        return interval.ci_high < 0
+    return False
+
+
+def _power_sentence(simulation: PowerSimulation, margin: float) -> str:
+    grid = ", ".join(str(count) for count in simulation.grid)
+    target = f"{simulation.target_power:.2f}"
+    header = (
+        f"Seeded power simulation (seed {simulation.seed}, {simulation.studies} studies, "
+        f"target power {target}, trial counts {grid})"
+    )
+    if simulation.goal == "inside-margin":
+        event = f"a percentile CI inside ±{margin * 100:.1f} pp"
+    else:
+        event = "a percentile CI that excludes zero in the direction of the current estimate"
+    power = f"{simulation.power:.2f}"
+    note = (
+        "This seeded simulation is separate from the 1/sqrt(n) approximation above. "
+        "It does not apply the outlier check."
+    )
+    if simulation.reached_target:
+        return (
+            f"{header}: {simulation.trials_per_task} trials per task reached estimated power {power} "
+            f"for {event}. {note}"
+        )
+    return (
+        f"{header}: none of those trial counts reached the target "
+        f"(highest estimated power {power} at {simulation.trials_per_task} trials per task) for {event}. {note}"
+    )

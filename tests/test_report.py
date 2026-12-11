@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from tests.conftest import runs_for
-
 from skillcheck.formatting import format_pp
 from skillcheck.report import build_badge, finalize_document, render_markdown
 from skillcheck.stats import HELPS, INCONCLUSIVE, NO_EFFECT, Interval
+from tests.conftest import runs_for
 
 
 def _document(runs: list[object], **overrides: object) -> dict[str, object]:
@@ -89,6 +88,15 @@ def test_tampered_badge_is_recomputed_from_runs() -> None:
     text = render_markdown(recomputed)
     assert "no detectable effect" in text
     assert "+12%" not in text
+
+
+def test_wide_interval_report_labels_both_trial_suggestions() -> None:
+    document = _document(runs_for({"a": [1, 0, 0, -1, 1, 0], "b": [0, 1, -1, 0, 1, 0], "c": [1, -1, 0, 0, 0, 1]}))
+    reason = str(document["verdict"]["reason"])
+    assert "1/sqrt(n) approximation" in reason
+    assert "Seeded power simulation" in reason
+    assert document["verdict"]["power_simulation_trials"] is not None
+    assert "1/sqrt(n) approximation" in render_markdown(document)
 
 
 def test_cost_sentence_does_not_change_the_verdict() -> None:

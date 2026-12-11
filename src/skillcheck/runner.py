@@ -57,7 +57,7 @@ def run_evaluation(config: RunConfig) -> dict[str, object]:
     _validate(config)
     suite = load_suite(config.tasks)
     skills = resolve_skills(config.skills)
-    adapter = config.adapter if config.adapter is not None else build_adapter(config.agent, config.agent_options)
+    adapter = config.adapter if config.adapter is not None else _build_adapter(config)
     runs: list[RunRecord] = []
     started = time.perf_counter()
     for task in suite.tasks:
@@ -150,6 +150,14 @@ def write_outputs(document: dict[str, object], output_dir: Path) -> dict[str, Pa
         encoding="utf-8",
     )
     return paths
+
+
+def _build_adapter(config: RunConfig) -> AgentAdapter:
+    """Build the adapter. The noisy adapter uses `--seed` when it has no seed option."""
+    options = dict(config.agent_options)
+    if config.agent.strip().lower() == "noisy" and "seed" not in options:
+        options["seed"] = str(config.seed)
+    return build_adapter(config.agent, options)
 
 
 def _validate(config: RunConfig) -> None:

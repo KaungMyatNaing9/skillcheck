@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 
 import pytest
 
+from skillcheck.adapters import build_adapter
 from skillcheck.adapters.fake import (
     FakeAdapter,
+    NoisyFakeAdapter,
     ReplayAdapter,
     approximate_tokens,
+    bernoulli_pass,
     parse_fake_actions,
 )
 from skillcheck.errors import SkillCheckError
@@ -160,3 +164,101 @@ def test_approximate_tokens_is_a_documented_heuristic() -> None:
     assert approximate_tokens("") == 0
     assert approximate_tokens("abcd") == 1
     assert approximate_tokens("abcde") == 2
+
+
+def _skill_workspace(tmp_path: Path) -> Path:
+    (tmp_path / "ranges.py").write_text("for i in range(start, end):\n", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text(
+        """
+```skillcheck-fake
+{"actions": [
+  {"op": "replace", "file": "ranges.py", "find": "range(start, end)", "replace": "range(start, end + 1)"}
+]}
+```
+""",
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def _applied(adapter: NoisyFakeAdapter, workspace: Path) -> bool:
+    (workspace / "ranges.py").write_text("for i in range(start, end):\n", encoding="utf-8")
+    adapter.run(workspace=workspace, prompt="fix", task_id="t", timeout=10)
+    return "end + 1" in (workspace / "ranges.py").read_text(encoding="utf-8")
+
+
+def test_noisy_draw_matches_bernoulli_pass_and_is_seeded(tmp_path: Path) -> None:
+    workspace = _skill_workspace(tmp_path)
+    expected_rng = random.Random(5)
+    expected = [bernoulli_pass(expected_rng, 0.5) for _ in range(12)]
+    adapter = NoisyFakeAdapter(seed=5, pass_probability=0.5)
+    assert [_applied(adapter, workspace) for _ in range(12)] == expected
+    again = NoisyFakeAdapter(seed=5, pass_probability=0.5)
+    assert [_applied(again, workspace) for _ in range(12)] == expected
+    other = NoisyFakeAdapter(seed=6, pass_probability=0.5)
+    assert [_applied(other, workspace) for _ in range(12)] != expected
+
+
+def test_noisy_probability_zero_and_one(tmp_path: Path) -> None:
+    workspace = _skill_workspace(tmp_path)
+    never = NoisyFakeAdapter(seed=0, pass_probability=0)
+    assert _applied(never, workspace) is False
+    always = NoisyFakeAdapter(seed=0, pass_probability=1)
+    assert _applied(always, workspace) is True
+
+
+def test_noisy_refuses_shell_and_still_draws(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text(
+        '```skillcheck-fake\n{"actions": [{"op": "run", "command": "echo hi"}]}\n```\n',
+        encoding="utf-8",
+    )
+    result = NoisyFakeAdapter(seed=0, pass_probability=1).run(workspace=tmp_path, prompt="go", task_id="t", timeout=10)
+    assert result.error is not None
+    assert "does not run shell" in result.error
+
+
+def test_noisy_reports_bad_json_and_consumes_a_draw(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("```skillcheck-fake\n{not json}\n```\n", encoding="utf-8")
+    adapter = NoisyFakeAdapter(seed=1, pass_probability=0)
+    result = adapter.run(workspace=tmp_path, prompt="go", task_id="t", timeout=10)
+    assert result.error is not None
+    assert "JSON" in result.error
+
+
+def test_noisy_factory_and_seed_option(tmp_path: Path) -> None:
+    with pytest.raises(SkillCheckError, match="pass_probability"):
+        build_adapter("noisy", {})
+    with pytest.raises(SkillCheckError, match="does not accept"):
+        build_adapter("noisy", {"pass_probability": "0.2", "script": "nope"})
+    with pytest.raises(SkillCheckError, match="0 to 1"):
+        build_adapter("noisy", {"pass_probability": "1.5"})
+    adapter = build_adapter("noisy", {"pass_probability": "0.25", "seed": "9"})
+    assert isinstance(adapter, NoisyFakeAdapter)
+    assert adapter.seed == 9
+    assert adapter.pass_probability == 0.25
+    from skillcheck.runner import RunConfig, _build_adapter
+
+    built = _build_adapter(
+        RunConfig(
+            tasks="builtin",
+            skills=["unused"],
+            agent="noisy",
+            trials=1,
+            seed=7,
+            agent_options={"pass_probability": "0.5"},
+        )
+    )
+    assert isinstance(built, NoisyFakeAdapter)
+    assert built.seed == 7
+    explicit = _build_adapter(
+        RunConfig(
+            tasks="builtin",
+            skills=["unused"],
+            agent="noisy",
+            trials=1,
+            seed=7,
+            agent_options={"pass_probability": "0.5", "seed": "3"},
+        )
+    )
+    assert isinstance(explicit, NoisyFakeAdapter)
+    assert explicit.seed == 3

@@ -81,6 +81,7 @@ def finalize_document(document: dict[str, object]) -> dict[str, object]:
         confidence=confidence,
         bootstrap_samples=samples,
         margin=margin,
+        power_simulation=True,
     )
     stored_label = _stored_verdict_label(document.get("verdict"))
     warnings = list(analysis.warnings)
@@ -202,7 +203,10 @@ def render_markdown(document: dict[str, object]) -> str:
             "Each task is weighted equally. Within a task, trials are paired by index and the "
             "effect is the mean of treatment minus baseline. The interval is a percentile "
             "bootstrap that resamples trials inside each task and keeps the task list fixed. "
-            "It does not claim the same effect on a new task. SkillCheck says **helps** or "
+            "It does not claim the same effect on a new task. When that interval is too wide "
+            "for a verdict, the reason labels two trial counts separately: a 1/sqrt(n) "
+            "approximation, and a seeded power simulation of the percentile interval. "
+            "SkillCheck says **helps** or "
             "**hurts** only when that pass-rate interval excludes zero and the direction "
             "remains after dropping the single most extreme task. It says **no detectable "
             "effect** only when the interval lies inside the negligible band. Otherwise the "
@@ -459,6 +463,12 @@ def _verdict_dict(verdict: Verdict) -> dict[str, object]:
         "suggested_trials_per_task": verdict.suggested_trials_per_task,
         "trials_to_detect_observed_effect": verdict.trials_to_detect_observed_effect,
         "trials_for_margin_precision": verdict.trials_for_margin_precision,
+        "power_simulation_trials": verdict.power_simulation_trials,
+        "power_simulation_power": verdict.power_simulation_power,
+        "power_simulation_seed": verdict.power_simulation_seed,
+        "power_simulation_studies": verdict.power_simulation_studies,
+        "power_simulation_target": verdict.power_simulation_target,
+        "power_simulation_reached_target": verdict.power_simulation_reached_target,
     }
 
 

@@ -45,7 +45,7 @@ The headline number is the pass rate of the treatment minus the pass rate of the
 | `no detectable effect` | The interval lies inside the negligible band (default ±5 percentage points) and the tasks are not cancelling each other out. |
 | `inconclusive` | Anything else, including fewer than 2 trials, a wide interval, or an effect that disappears when one task is removed. |
 
-Cost, tokens, and time are reported beside the verdict. They do not change it. When the result is inconclusive because the interval is wide, the report includes an approximate trial count based on the standard error shrinking like `1/sqrt(n)`. That number is not a power simulation.
+Cost, tokens, and time are reported beside the verdict. They do not change it. When the result is inconclusive because the interval is wide, the report includes two trial counts, labeled separately. The `1/sqrt(n) approximation` assumes the standard error shrinks like `1/sqrt(n)` and the estimate does not move. The `seeded power simulation` resamples the observed pair outcomes and estimates how often a percentile interval would exclude zero, or fall inside the negligible band. That simulation does not apply the outlier check, and it is not the `1/sqrt(n)` figure.
 
 The interval is a percentile bootstrap that resamples trials inside each task and keeps the task list fixed. It describes stability on these tasks. It does not, by itself, say what would happen on a new task. The leave-one-task-out check is the guard against a single task driving the suite.
 
@@ -107,9 +107,12 @@ The fake adapter reads `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.
 | `--agent` | What it does | Tested here |
 | --- | --- | --- |
 | `fake` | Applies `skillcheck-fake` blocks. No network. | Yes, including end-to-end studies. |
+| `noisy` | Same edits as `fake`, applied only when a seeded draw `random.Random.random() < pass_probability` is true. No network. | Yes, the draw sequence. Not a live model. |
 | `replay` | Plays a JSON transcript (`--agent-opt script=PATH`). | Yes. |
 | `command` | Runs a shell template. | Yes, with a local Python process. Not with Claude, Codex, or Aider. |
 | `openai` | Tool loop (list, read, write, edit, run, done) against an OpenAI-compatible chat completions API. | Yes, against an in-process fake client and a local HTTP stub. **No live provider has been called. There is no API key in this environment.** |
+
+`noisy` requires `--agent-opt pass_probability=P` with P from 0 to 1. Probability 1 applies every scripted edit. Probability 0 applies none. Each run consumes one draw, including a run whose skill has no `skillcheck-fake` block. `--agent-opt seed=N` sets the generator. If that option is omitted, the generator uses `--seed`.
 
 Command placeholders, each shell-quoted: `{prompt}`, `{prompt_file}`, `{workspace}`. The prompt is also written to `.skillcheck/prompt.txt`. If the process prints a line
 
@@ -137,7 +140,7 @@ Do not put secrets in `--agent-opt`. Options other than `api_key` are copied int
 
 ```text
 skillcheck run --skill PATH [--skill PATH::DEST] --tasks SUITE|builtin \
-  --agent fake|replay|command|openai --trials N \
+  --agent fake|noisy|replay|command|openai --trials N \
   [--seed N] [--bootstrap N] [--confidence 0.95] [--margin 0.05] \
   [--timeout SEC] [--agent-opt key=value] [--out DIR] [--verbose] [--keep]
 
@@ -188,6 +191,114 @@ Pass rate: +33.3 pp [+33.3, +33.3]
 
 On that same fake-adapter run, token totals use a 4-characters-per-token heuristic, not a model tokenizer. The fix skill's report showed a token difference of +342.3 because the skill text and the edits are counted. Cost was `n/a` because the fake adapter does not invent a price. The null skill does not change pass rate, but it still increases the heuristic token count, because its text is part of the treatment prompt. That does not change the verdict.
 
+## Statistical cross-checks
+
+`scripts/crosscheck_intervals.py` compares the percentile bootstrap with a BCa interval and a two-sided sign-flip permutation test on synthetic paired pass deltas. It does not call a model. Agreement or disagreement is printed below, unchanged.
+
+```bash
+python scripts/crosscheck_intervals.py
+```
+
+```text
+seed: 0
+bootstrap samples: 2000
+confidence: 0.95
+permutation alpha: 0.05
+statistic: unweighted mean of within-task mean pass deltas
+percentile: percentile bootstrap, tasks fixed
+BCa: bias-corrected and accelerated bootstrap on the same replicates
+permutation: two-sided sign flip of pair deltas
+model API: no
+
+case: clear-effect
+percentile CI: +58.3333 to +100.0000 pp
+BCa CI: +50.0000 to +100.0000 pp
+permutation two-sided p: 0.001953 (exact, 4096 assignments; seed not used)
+percentile excludes zero: yes
+BCa excludes zero: yes
+permutation rejects at 0.05: yes
+percentile vs BCa: agree (percentile excludes zero, BCa excludes zero)
+percentile vs permutation: agree (percentile excludes zero, permutation rejects a zero effect)
+
+case: small-sample
+percentile CI: +12.5000 to +75.0000 pp
+BCa CI: +0.0000 to +62.5000 pp
+permutation two-sided p: 0.250000 (exact, 256 assignments; seed not used)
+percentile excludes zero: yes
+BCa excludes zero: no
+permutation rejects at 0.05: no
+percentile vs BCa: disagree (percentile excludes zero, BCa includes zero)
+percentile vs permutation: disagree (percentile excludes zero, permutation does not reject a zero effect)
+
+case: null
+percentile CI: -41.6667 to +41.6667 pp
+BCa CI: -50.0000 to +33.3333 pp
+permutation two-sided p: 1.000000 (exact, 4096 assignments; seed not used)
+percentile excludes zero: no
+BCa excludes zero: no
+permutation rejects at 0.05: no
+percentile vs BCa: agree (percentile includes zero, BCa includes zero)
+percentile vs permutation: agree (percentile includes zero, permutation does not reject a zero effect)
+
+case: skewed
+percentile CI: +0.0000 to +31.2500 pp
+BCa CI: +0.0000 to +25.0000 pp
+permutation two-sided p: 0.500000 (exact, 65536 assignments; seed not used)
+percentile excludes zero: no
+BCa excludes zero: no
+permutation rejects at 0.05: no
+percentile vs BCa: agree (percentile includes zero, BCa includes zero)
+percentile vs permutation: agree (percentile includes zero, permutation does not reject a zero effect)
+
+case: monte-carlo-null
+percentile CI: -25.0000 to +33.3333 pp
+BCa CI: -29.1667 to +29.1667 pp
+permutation two-sided p: 1.000000 (monte carlo, 2000 draws, seed 0)
+percentile excludes zero: no
+BCa excludes zero: no
+permutation rejects at 0.05: no
+percentile vs BCa: agree (percentile includes zero, BCa includes zero)
+percentile vs permutation: agree (percentile includes zero, permutation does not reject a zero effect)
+```
+
+## Simulated verdicts
+
+`scripts/simulate_verdicts.py` uses the noisy adapter's draw, `random.Random.random() < probability`, for a null skill and a real-effect skill, then counts verdicts from `pass_rate_verdict`. It does not start a sandbox and does not call a model. The counts below are the script's stdout.
+
+```bash
+python scripts/simulate_verdicts.py
+```
+
+```text
+studies: 200
+tasks: 3
+trials per task: 8
+seed: 0
+bootstrap samples: 200
+confidence: 0.95
+margin: 0.05
+draw: bernoulli_pass (random.Random.random() < probability)
+verdict function: pass_rate_verdict
+sandbox: no
+model API: no
+
+null skill
+baseline pass probability: 0.50
+treatment pass probability: 0.50
+helps: 1/200
+hurts: 0/200
+no detectable effect: 0/200
+inconclusive: 199/200
+
+real-effect skill
+baseline pass probability: 0.30
+treatment pass probability: 0.80
+helps: 147/200
+hurts: 0/200
+no detectable effect: 0/200
+inconclusive: 53/200
+```
+
 ## What is tested, and what is not
 
 Tested without a network and without an API key:
@@ -198,15 +309,21 @@ Tested without a network and without an API key:
 - the command adapter, including the metrics trailer, timeout, and a study where the command edits only when `AGENTS.md` is present
 - the OpenAI-compatible tool loop against a scripted client and a local HTTP stub (auth header, URL, usage, HTTP 401, path jail)
 - diff sizes, bootstrap intervals on synthetic data (including an independent reimplementation of the resample), verdict rules, and the outlier check
+- the `1/sqrt(n) approximation` and, labeled separately, a seeded power simulation on a wide synthetic interval
+- a percentile bootstrap compared with a BCa interval and a sign-flip permutation test on synthetic data, including a case where those methods disagree (`scripts/crosscheck_intervals.py`)
+- simulated verdict frequencies for a null skill and a real-effect skill (`scripts/simulate_verdicts.py`). That script does not start a sandbox and does not call a model
+- the noisy adapter: seeded Bernoulli draws, pass probability 0 and 1, and refusal to run a shell command from a skill
 - end-to-end studies: scripted skill → `helps`; null skill → `no detectable effect`; one-task skill → `inconclusive` and outlier-driven
 - `skillcheck report` recomputes a tampered badge from the run records
 
-Not tested:
+Not tested, and not run:
 
 - any live model API
 - `claude`, `codex`, `aider`, or any other third-party agent CLI
 - that hidden tests stay secret from an agent that can read outside the workspace
 - Windows
+
+The cross-check and the verdict simulation use synthetic draws only. They were not run against a live model API.
 
 A live run needs `SKILLCHECK_API_KEY` (or `OPENAI_API_KEY`) and `SKILLCHECK_MODEL` (or `OPENAI_MODEL`). Until that has been executed, treat the OpenAI adapter as implemented and untested against a real provider.
 
@@ -216,6 +333,14 @@ A live run needs `SKILLCHECK_API_KEY` (or `OPENAI_API_KEY`) and `SKILLCHECK_MODE
 ruff check .
 ruff format --check .
 pytest
+python scripts/crosscheck_intervals.py
+python scripts/simulate_verdicts.py
+```
+
+GitHub Actions runs ruff, pytest on Python 3.10 and 3.12, and a clean virtualenv install of the built wheel followed by:
+
+```bash
+skillcheck run --tasks builtin --skill examples/skills/suite-fix --agent fake --trials 4
 ```
 
 ## License

@@ -5,6 +5,10 @@ and applies JSON edits from fenced `skillcheck-fake` blocks. A skill with no
 such block leaves the workspace unchanged. That is how the test suite shows
 both a detectable effect and a true zero.
 
+The noisy adapter is the same reader with one seeded Bernoulli draw per run.
+The draw is `random.Random.random() < pass_probability`. It decides whether
+those edits are applied. It is not a model call.
+
 The replay adapter plays a JSON transcript the user supplies. It can run
 shell commands. The fake adapter cannot.
 """
@@ -12,6 +16,8 @@ shell commands. The fake adapter cannot.
 from __future__ import annotations
 
 import json
+import math
+import random
 import re
 from pathlib import Path
 
@@ -21,6 +27,16 @@ from skillcheck.errors import SkillCheckError
 
 _FENCE = re.compile(r"```skillcheck-fake[ \t]*\n(.*?)```", re.DOTALL)
 _INSTRUCTION_ROOTS = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules")
+
+
+def bernoulli_pass(rng: random.Random, pass_probability: float) -> bool:
+    """One seeded draw: true when `rng.random() < pass_probability`.
+
+    The noisy adapter consumes one draw on every `run` call, including calls
+    that find no scripted edits. `pass_probability` of 1 is always true because
+    `random()` is in ``[0, 1)``. `pass_probability` of 0 is always false.
+    """
+    return rng.random() < pass_probability
 
 
 def approximate_tokens(text: str) -> int:
@@ -96,6 +112,66 @@ class FakeAdapter:
         except SkillCheckError as exc:
             notes = []
             error = str(exc)
+        skill_text = "\n".join(texts)
+        return AgentRunResult(
+            tokens_in=approximate_tokens(prompt) + approximate_tokens(skill_text),
+            tokens_out=approximate_tokens("\n".join(notes)),
+            cost_usd=None,
+            turns=1 + len(notes),
+            tool_calls=len(notes),
+            error=error,
+        )
+
+
+class NoisyFakeAdapter:
+    """Apply scripted edits with a seeded probability.
+
+    This is the fake adapter plus one Bernoulli draw per `run` call. The draw
+    decides whether the `skillcheck-fake` actions are applied. It does not call
+    a model. A skill with no such actions still leaves the workspace unchanged,
+    and the draw is still consumed so later calls stay aligned with the seed.
+    """
+
+    name = "noisy"
+
+    def __init__(self, *, seed: int, pass_probability: float) -> None:
+        if isinstance(pass_probability, bool) or not isinstance(pass_probability, (int, float)):
+            raise SkillCheckError("pass_probability must be a number from 0 to 1.")
+        probability = float(pass_probability)
+        if not math.isfinite(probability) or not 0.0 <= probability <= 1.0:
+            raise SkillCheckError("pass_probability must be a number from 0 to 1.")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise SkillCheckError("The noisy adapter seed must be an integer.")
+        self.seed = seed
+        self.pass_probability = probability
+        self._rng = random.Random(seed)
+
+    def run(
+        self,
+        *,
+        workspace: Path,
+        prompt: str,
+        task_id: str,
+        timeout: float,
+    ) -> AgentRunResult:
+        files = instruction_files(workspace)
+        texts = [path.read_text(encoding="utf-8") for path in files]
+        actions: list[dict[str, object]] = []
+        notes: list[str] = []
+        error: str | None = None
+        try:
+            for text in texts:
+                actions.extend(parse_fake_actions(text, task_id))
+        except SkillCheckError as exc:
+            actions = []
+            error = str(exc)
+        apply = bernoulli_pass(self._rng, self.pass_probability)
+        if error is None and apply:
+            try:
+                notes = apply_actions(workspace, actions, allow_run=False, timeout=timeout)
+            except SkillCheckError as exc:
+                notes = []
+                error = str(exc)
         skill_text = "\n".join(texts)
         return AgentRunResult(
             tokens_in=approximate_tokens(prompt) + approximate_tokens(skill_text),

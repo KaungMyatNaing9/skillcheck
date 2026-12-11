@@ -49,9 +49,14 @@ def build_parser() -> argparse.ArgumentParser:
     run = subparsers.add_parser("run", help="Run a baseline vs treatment evaluation")
     run.add_argument("--skill", action="append", required=True, help="Skill file, directory, or PATH::DEST")
     run.add_argument("--tasks", required=True, help="Suite file, suite directory, or 'builtin'")
-    run.add_argument("--agent", required=True, help="fake, replay, command, or openai")
+    run.add_argument("--agent", required=True, help="fake, noisy, replay, command, or openai")
     run.add_argument("--trials", type=int, required=True, help="Trials per task per condition")
-    run.add_argument("--seed", type=int, default=0, help="Bootstrap seed (default: 0)")
+    run.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Bootstrap seed. The noisy adapter uses it when --agent-opt seed is omitted (default: 0)",
+    )
     run.add_argument("--bootstrap", type=int, default=4000, help="Bootstrap draws (default: 4000, minimum 200)")
     run.add_argument("--confidence", type=float, default=0.95, help="Interval level (default: 0.95)")
     run.add_argument(
