@@ -302,7 +302,7 @@ tasks:
             tasks=str(suite),
             skills=[str(skill)],
             agent="openai",
-            trials=2,
+            trials=6,
             bootstrap_samples=200,
             output_dir=None,
             adapter=Hooked(

@@ -58,7 +58,7 @@ def test_inconclusive_badge_does_not_lead_with_a_pass_rate_claim() -> None:
 def test_markdown_contains_the_task_and_disclaimer() -> None:
     from tests.conftest import runs_for as build
 
-    document = _document(build({"alpha": [1, 1], "beta": [1, 1]}))
+    document = _document(build({"alpha": [1, 1, 1, 1, 1, 1], "beta": [1, 1, 1, 1, 1, 1]}))
     text = render_markdown(document)
     assert "Verdict: helps" in text
     assert "alpha" in text
@@ -101,7 +101,7 @@ def test_wide_interval_report_labels_both_trial_suggestions() -> None:
 
 def test_cost_sentence_does_not_change_the_verdict() -> None:
     document = _document(
-        runs_for({"alpha": [1, 1], "beta": [1, 1]}, cost=(1.0, 2.0)),
+        runs_for({"alpha": [1, 1, 1, 1, 1, 1], "beta": [1, 1, 1, 1, 1, 1]}, cost=(1.0, 2.0)),
     )
     text = render_markdown(document)
     assert "Verdict: helps" in text

@@ -12,6 +12,7 @@ from skillcheck.stats import (
     HURTS,
     INCONCLUSIVE,
     NO_EFFECT,
+    VERDICT_PERMUTATION_SAMPLES,
     Interval,
     analyze,
     bca_interval,
@@ -72,8 +73,49 @@ def test_constant_effect_has_a_zero_width_interval() -> None:
     assert analysis.pass_rate.estimate == 1
     assert analysis.pass_rate.ci_low == 1
     assert analysis.pass_rate.ci_high == 1
-    assert analysis.verdict.label == HELPS
+    # Four pairs of +1 have an exact sign-flip p of 0.125, so the percentile
+    # interval excludes zero and the permutation test does not.
+    assert analysis.verdict.unadjusted_label == HELPS
+    assert analysis.verdict.label == INCONCLUSIVE
+    assert analysis.verdict.permutation_agrees is False
     assert analysis.verdict.outlier_driven is False
+
+
+def test_small_sample_percentile_and_permutation_disagree() -> None:
+    """Cross-check case `small-sample`: percentile excludes zero, permutation p is 0.25."""
+    runs = runs_for({"task-a": [1, 1, 0, 0], "task-b": [1, 0, 0, 0]})
+    analysis = analyze(
+        runs,
+        seed=0,
+        confidence=0.95,
+        bootstrap_samples=2000,
+        margin=0.05,
+    )
+    perm = permutation_test(pair_runs(runs), pass_delta, seed=0, samples=VERDICT_PERMUTATION_SAMPLES)
+    assert analysis.pass_rate.ci_low > 0
+    assert analysis.pass_rate.ci_high > 0
+    assert analysis.verdict.unadjusted_label == HELPS
+    assert perm.exact is True
+    assert perm.p_value == pytest.approx(0.25)
+    assert perm.p_value >= 0.05
+    assert analysis.verdict.label == INCONCLUSIVE
+    again = pass_rate_verdict(runs, seed=0, confidence=0.95, bootstrap_samples=2000, margin=0.05)
+    assert again.label == INCONCLUSIVE
+
+
+def test_larger_constant_effect_keeps_helps_when_permutation_agrees() -> None:
+    analysis = analyze(
+        runs_for({"a": [1, 1, 1, 1, 1, 1], "b": [1, 1, 1, 1, 1, 1]}),
+        seed=0,
+        confidence=0.95,
+        bootstrap_samples=200,
+        margin=0.05,
+    )
+    assert analysis.pass_rate.ci_low == 1
+    assert analysis.verdict.permutation_rejects is True
+    assert analysis.verdict.permutation_agrees is True
+    assert analysis.verdict.label == HELPS
+    assert "agree" in analysis.verdict.reason
 
 
 def test_tasks_are_weighted_equally_when_trial_counts_differ() -> None:
@@ -134,13 +176,14 @@ def test_null_effect_is_no_detectable_effect() -> None:
 
 def test_uniform_negative_effect_hurts() -> None:
     analysis = analyze(
-        runs_for({"a": [-1, -1], "b": [-1, -1]}),
+        runs_for({"a": [-1, -1, -1, -1, -1, -1], "b": [-1, -1, -1, -1, -1, -1]}),
         seed=0,
         confidence=0.95,
         bootstrap_samples=200,
         margin=0.05,
     )
     assert analysis.verdict.label == HURTS
+    assert analysis.verdict.permutation_agrees is True
     assert analysis.pass_rate.estimate == -1
 
 
@@ -266,7 +309,9 @@ def test_zero_width_and_single_task_warnings() -> None:
     text = " ".join(analysis.warnings)
     assert "one task" in text
     assert "zero width" in text
-    assert analysis.verdict.label == HELPS
+    assert analysis.verdict.unadjusted_label == HELPS
+    assert analysis.verdict.label == INCONCLUSIVE
+    assert analysis.verdict.permutation_agrees is False
 
 
 def test_normal_quantile_matches_known_values() -> None:

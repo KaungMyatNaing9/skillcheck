@@ -29,11 +29,20 @@ Verdict
 -------
 On the pass-rate difference only:
 
-- ``helps`` when the interval is entirely above zero and the outlier check agrees
-- ``hurts`` when the interval is entirely below zero and the outlier check agrees
+- ``helps`` when the percentile interval is entirely above zero, the outlier
+  check agrees, and a two-sided sign-flip permutation test rejects a zero
+  effect at alpha ``1 - confidence``
+- ``hurts`` when the percentile interval is entirely below zero, the outlier
+  check agrees, and that same permutation test rejects
 - ``no detectable effect`` when the interval lies inside ±margin (default 5 pp)
   and the tasks are not cancelling each other out
-- ``inconclusive`` otherwise, including fewer than 2 trials
+- ``inconclusive`` otherwise, including fewer than 2 trials and a percentile
+  interval that excludes zero while the permutation test does not
+
+The reported interval stays the percentile bootstrap. A BCa interval is a
+cross-check, not the verdict interval: at the small samples where the
+percentile interval excludes zero too readily, the permutation test is exact
+and the BCa correction is not.
 
 Cost and token intervals are reported beside the verdict. They never change it.
 
@@ -60,6 +69,7 @@ from skillcheck.formatting import format_confidence, format_pp
 from skillcheck.models import RunRecord
 
 MIN_BOOTSTRAP_SAMPLES = 200
+VERDICT_PERMUTATION_SAMPLES = 2000
 HELPS = "helps"
 HURTS = "hurts"
 NO_EFFECT = "no detectable effect"
@@ -155,6 +165,10 @@ class Verdict:
     power_simulation_studies: int | None = None
     power_simulation_target: float | None = None
     power_simulation_reached_target: bool | None = None
+    permutation_p_value: float | None = None
+    permutation_rejects: bool | None = None
+    permutation_exact: bool | None = None
+    permutation_agrees: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1101,7 +1115,7 @@ def _verdict_from_pairs(
         reduced_interval = bootstrap_interval(
             reduced_map, pass_delta, seed=seed, samples=bootstrap_samples, confidence=confidence
         )
-    return classify_verdict(
+    verdict = classify_verdict(
         trials=min_trials,
         margin=margin,
         confidence=confidence,
@@ -1110,6 +1124,71 @@ def _verdict_from_pairs(
         extreme_task_id=extreme_task_id,
         extreme_effect=extreme_effect,
         task_count=len(by_task),
+    )
+    return _apply_permutation_agreement(verdict, by_task, seed=seed, confidence=confidence)
+
+
+def _apply_permutation_agreement(
+    verdict: Verdict,
+    by_task: dict[str, list[Pair]],
+    *,
+    seed: int,
+    confidence: float,
+) -> Verdict:
+    """Refuse helps or hurts unless the permutation test rejects a zero effect.
+
+    The percentile interval can exclude zero on a handful of pairs when most
+    sign flips are still as large as the observed mean. The sign-flip test is
+    exact for up to 16 pairs. Agreement means the percentile interval already
+    produced helps or hurts and the permutation p-value is below ``1 - confidence``.
+    Disagreement becomes inconclusive. The permutation test does not create a
+    directional verdict on its own.
+    """
+    if verdict.label not in {HELPS, HURTS}:
+        return verdict
+    result = permutation_test(
+        by_task,
+        pass_delta,
+        seed=seed,
+        samples=VERDICT_PERMUTATION_SAMPLES,
+    )
+    alpha = 1 - confidence
+    rejects = result.p_value < alpha
+    detail = _permutation_sentence(result, alpha, rejects=rejects)
+    if rejects:
+        return replace(
+            verdict,
+            reason=f"{verdict.reason} {detail} The percentile interval and the permutation test agree.",
+            permutation_p_value=result.p_value,
+            permutation_rejects=True,
+            permutation_exact=result.exact,
+            permutation_agrees=True,
+        )
+    return replace(
+        verdict,
+        label=INCONCLUSIVE,
+        reason=(
+            f"{verdict.reason} {detail} "
+            "SkillCheck will not call this helps or hurts, because the percentile interval "
+            "and the permutation test disagree."
+        ),
+        permutation_p_value=result.p_value,
+        permutation_rejects=False,
+        permutation_exact=result.exact,
+        permutation_agrees=False,
+    )
+
+
+def _permutation_sentence(result: PermutationResult, alpha: float, *, rejects: bool) -> str:
+    decision = "rejects" if rejects else "does not reject"
+    alpha_text = f"{alpha:.2f}"
+    if result.exact:
+        how = f"exact, {result.permutations} assignments"
+    else:
+        how = f"monte carlo, {result.permutations} draws, seed {result.seed}"
+    return (
+        f"The sign-flip permutation test {decision} a zero effect "
+        f"(two-sided p {result.p_value:.6f}, alpha {alpha_text}, {how})."
     )
 
 

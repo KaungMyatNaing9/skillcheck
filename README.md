@@ -2,7 +2,7 @@
 
 SkillCheck measures whether a skill or instruction file changes a coding agent's results on a task suite you choose. It runs the same tasks with the file absent (baseline) and with the file installed (treatment), then reports the pass-rate difference with a bootstrap confidence interval.
 
-A verdict of **helps**, **hurts**, or **no detectable effect** is used only when that interval supports it. Otherwise the result is **inconclusive**. One extreme task cannot carry a directional claim.
+A verdict of **helps** or **hurts** is used only when the percentile interval supports it and a sign-flip permutation test agrees. **No detectable effect** is used when the interval lies inside a negligible band. Otherwise the result is **inconclusive**. One extreme task cannot carry a directional claim.
 
 Author: Kaung Myat Naing ([KaungMyatNaing9](https://github.com/KaungMyatNaing9)). License: MIT.
 
@@ -12,15 +12,17 @@ This repository is a local evaluation tool. It does not publish results, call ex
 
 Requires Python 3.10 or newer. The tests in this checkout were run on Python 3.12.
 
+Create the virtualenv with `python3`. After it is activated, that environment provides `python` and `skillcheck`. If `python3 -m venv` says that ensurepip is unavailable, install the operating system's `python3-venv` package and run the command again. This checkout is not tested on Windows; the activate script there is `.venv\Scripts\activate`.
+
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
 ```
 
 ## Quick start
 
-No API key and no third-party agent CLI are required. The `fake` adapter applies edits only when a skill contains a fenced `skillcheck-fake` JSON block. It is a deterministic stand-in for the pipeline, not a model.
+Run these from the repository root after the install above. No API key and no third-party agent CLI are required. The `fake` adapter applies edits only when a skill contains a fenced `skillcheck-fake` JSON block. It is a deterministic stand-in for the pipeline, not a model.
 
 ```bash
 skillcheck tasks list
@@ -40,14 +42,16 @@ The headline number is the pass rate of the treatment minus the pass rate of the
 
 | Verdict | When SkillCheck uses it |
 | --- | --- |
-| `helps` | The pass-rate interval is entirely above zero, and dropping the most extreme task does not remove that direction. |
-| `hurts` | The interval is entirely below zero, and the outlier check agrees. |
+| `helps` | The percentile interval is entirely above zero, the sign-flip permutation test rejects a zero effect, and dropping the most extreme task does not remove that direction. |
+| `hurts` | The percentile interval is entirely below zero, the permutation test rejects a zero effect, and the outlier check agrees. |
 | `no detectable effect` | The interval lies inside the negligible band (default ±5 percentage points) and the tasks are not cancelling each other out. |
-| `inconclusive` | Anything else, including fewer than 2 trials, a wide interval, or an effect that disappears when one task is removed. |
+| `inconclusive` | Anything else, including fewer than 2 trials, a wide interval, an effect that disappears when one task is removed, or a percentile interval that excludes zero while the permutation test does not. |
 
 Cost, tokens, and time are reported beside the verdict. They do not change it. When the result is inconclusive because the interval is wide, the report includes two trial counts, labeled separately. The `1/sqrt(n) approximation` assumes the standard error shrinks like `1/sqrt(n)` and the estimate does not move. The `seeded power simulation` resamples the observed pair outcomes and estimates how often a percentile interval would exclude zero, or fall inside the negligible band. That simulation does not apply the outlier check, and it is not the `1/sqrt(n)` figure.
 
 The interval is a percentile bootstrap that resamples trials inside each task and keeps the task list fixed. It describes stability on these tasks. It does not, by itself, say what would happen on a new task. The leave-one-task-out check is the guard against a single task driving the suite.
+
+A directional verdict also requires a two-sided sign-flip permutation test of the same paired differences, at alpha `1 - confidence` (0.05 for a 95% interval). On small samples the percentile interval can exclude zero while that test does not. SkillCheck then returns **inconclusive**. The reported interval stays the percentile interval. A BCa interval is computed in the cross-check below and is not the verdict interval: at those small samples the permutation test is exact, and the BCa correction is not.
 
 ## Tasks
 
@@ -163,7 +167,7 @@ The following is the real stdout of the fake adapter on the built-in suite in th
 ```text
 warning: Every paired trial agreed, so the pass-rate interval has zero width. That is expected when the agent is deterministic. For a stochastic agent, a zero-width interval at a small trial count can happen by chance; add trials before treating the verdict as stable.
 Verdict: helps
-The 95% CI for the pass-rate difference is entirely above zero (+100.0 to +100.0 pp), and the direction stays the same after removing the most extreme task (fix-inclusive-sum).
+The 95% CI for the pass-rate difference is entirely above zero (+100.0 to +100.0 pp), and the direction stays the same after removing the most extreme task (fix-inclusive-sum). The sign-flip permutation test rejects a zero effect (two-sided p 0.000488, alpha 0.05, exact, 4096 assignments). The percentile interval and the permutation test agree.
 Pass rate: +100.0 pp [+100.0, +100.0]
 ```
 
@@ -289,6 +293,7 @@ helps: 1/200
 hurts: 0/200
 no detectable effect: 0/200
 inconclusive: 199/200
+null skill directional false positives (helps or hurts): 1/200
 
 real-effect skill
 baseline pass probability: 0.30
@@ -308,7 +313,7 @@ Tested without a network and without an API key:
 - fake and replay adapters, including refusal to run shell from a skill and refusal to write outside the workspace
 - the command adapter, including the metrics trailer, timeout, and a study where the command edits only when `AGENTS.md` is present
 - the OpenAI-compatible tool loop against a scripted client and a local HTTP stub (auth header, URL, usage, HTTP 401, path jail)
-- diff sizes, bootstrap intervals on synthetic data (including an independent reimplementation of the resample), verdict rules, and the outlier check
+- diff sizes, bootstrap intervals on synthetic data (including an independent reimplementation of the resample), verdict rules, the outlier check, and the small-sample case where the percentile interval excludes zero and the permutation test does not (the verdict stays `inconclusive`)
 - the `1/sqrt(n) approximation` and, labeled separately, a seeded power simulation on a wide synthetic interval
 - a percentile bootstrap compared with a BCa interval and a sign-flip permutation test on synthetic data, including a case where those methods disagree (`scripts/crosscheck_intervals.py`)
 - simulated verdict frequencies for a null skill and a real-effect skill (`scripts/simulate_verdicts.py`). That script does not start a sandbox and does not call a model
@@ -326,6 +331,31 @@ Not tested, and not run:
 The cross-check and the verdict simulation use synthetic draws only. They were not run against a live model API.
 
 A live run needs `SKILLCHECK_API_KEY` (or `OPENAI_API_KEY`) and `SKILLCHECK_MODEL` (or `OPENAI_MODEL`). Until that has been executed, treat the OpenAI adapter as implemented and untested against a real provider.
+
+## Run it on your own skill with a real model
+
+This calls a provider and can spend money. Nothing in this repository's tests has made that call. There is no API key in this environment.
+
+From the repository root, with the virtualenv activated:
+
+```bash
+export SKILLCHECK_API_KEY="your key"
+export SKILLCHECK_MODEL="the model id"
+# optional: export SKILLCHECK_BASE_URL="https://api.openai.com/v1"
+# Cost is filled in only when both of these are set:
+# export SKILLCHECK_INPUT_USD_PER_MILLION="2"
+# export SKILLCHECK_OUTPUT_USD_PER_MILLION="8"
+
+skillcheck run \
+  --tasks path/to/suite.yaml \
+  --skill path/to/your-skill \
+  --agent openai \
+  --trials 4
+```
+
+`SKILLCHECK_API_KEY` falls back to `OPENAI_API_KEY`. `SKILLCHECK_MODEL` falls back to `OPENAI_MODEL`. There is no default model and no default key. `SKILLCHECK_BASE_URL` falls back to `OPENAI_BASE_URL`, then `https://api.openai.com/v1`.
+
+If the key is missing, SkillCheck stops before any request and prints `Missing API key`. If `--skill` points at a folder or file that is not there, it prints `Missing skill folder or file`. If `--tasks` is missing, it prints `Task suite not found`. If the suite file is not valid YAML or JSON, it prints `Bad task file`.
 
 ## Development
 

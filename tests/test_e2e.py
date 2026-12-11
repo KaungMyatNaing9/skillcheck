@@ -179,7 +179,7 @@ def test_user_suite_and_module_entrypoint(tmp_path: Path) -> None:
             "--agent",
             "fake",
             "--trials",
-            "2",
+            "6",
             "--bootstrap",
             "200",
             "--out",
@@ -199,3 +199,80 @@ def test_user_suite_and_module_entrypoint(tmp_path: Path) -> None:
     )
     assert completed.returncode == 0
     assert "skillcheck 0.1.0" in completed.stdout
+
+
+def test_cli_names_a_missing_key_a_missing_skill_and_a_bad_task_file(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("no network")),
+    )
+    monkeypatch.delenv("SKILLCHECK_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("SKILLCHECK_MODEL", "test-model")
+    assert (
+        main(
+            [
+                "run",
+                "--tasks",
+                "builtin",
+                "--skill",
+                str(NULL),
+                "--agent",
+                "openai",
+                "--trials",
+                "1",
+                "--bootstrap",
+                "200",
+                "--out",
+                str(tmp_path / "no-key"),
+            ]
+        )
+        == 1
+    )
+    assert (
+        main(
+            [
+                "run",
+                "--tasks",
+                "builtin",
+                "--skill",
+                str(tmp_path / "no-such-skill"),
+                "--agent",
+                "fake",
+                "--trials",
+                "1",
+                "--bootstrap",
+                "200",
+                "--out",
+                str(tmp_path / "no-skill"),
+            ]
+        )
+        == 1
+    )
+    bad_tasks = tmp_path / "suite.yaml"
+    bad_tasks.write_text("tasks: [\n", encoding="utf-8")
+    assert (
+        main(
+            [
+                "run",
+                "--tasks",
+                str(bad_tasks),
+                "--skill",
+                str(NULL),
+                "--agent",
+                "fake",
+                "--trials",
+                "1",
+                "--bootstrap",
+                "200",
+                "--out",
+                str(tmp_path / "bad-tasks"),
+            ]
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert "Missing API key" in err
+    assert "SKILLCHECK_API_KEY" in err
+    assert "Missing skill folder or file" in err
+    assert "Bad task file" in err

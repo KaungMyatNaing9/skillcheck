@@ -72,6 +72,12 @@ def test_mdc_and_cursorrules(tmp_path: Path) -> None:
     assert dests == {".cursor/rules/style.mdc", ".cursorrules"}
 
 
+def test_missing_skill_folder_names_the_path(tmp_path: Path) -> None:
+    missing = tmp_path / "no-such-skill"
+    with pytest.raises(SkillCheckError, match="Missing skill folder or file"):
+        resolve_skills([str(missing)])
+
+
 def test_unknown_file_and_traversal(tmp_path: Path) -> None:
     notes = tmp_path / "notes.md"
     notes.write_text("nope\n", encoding="utf-8")

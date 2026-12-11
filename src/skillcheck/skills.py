@@ -57,7 +57,10 @@ def _resolve_one(spec: str) -> list[SkillFile]:
         path = Path.cwd() / path
     path = path.resolve()
     if not path.exists():
-        raise SkillCheckError(f"Skill path does not exist: {path}")
+        raise SkillCheckError(
+            f"Missing skill folder or file: {path}. "
+            "Pass --skill with a path that exists, such as a SKILL.md file or a skill directory."
+        )
     if explicit_dest is not None:
         return _resolve_explicit(path, explicit_dest)
     if path.is_file():
